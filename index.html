@@ -796,6 +796,15 @@
       .site-title { font-size: 36px; }
       .tab-btn.t-stats span:last-child { display: none; }
     }
+      .checkin-card {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      margin: 14px 0 6px; padding: 12px 16px;
+      border: 1px solid rgba(255,255,255,0.12); border-radius: 12px;
+      background: rgba(255,255,255,0.04);
+    }
+    .checkin-text { display: flex; flex-direction: column; gap: 2px; font-size: 14px; }
+    .checkin-text span { opacity: 0.7; font-size: 13px; }
+    .checkin-msg { min-height: 18px; margin: 0 0 8px; font-size: 13px; opacity: 0.8; }
   </style>
 </head>
 <body>
@@ -839,6 +848,16 @@
       </div>
       <button class="btn btn-ghost btn-sm" onclick="disconnectWallet()">Disconnect</button>
     </div>
+
+    <!-- Daily check-in -->
+    <div class="checkin-card" id="checkin-card">
+      <div class="checkin-text">
+        <strong>🔥 Daily check-in</strong>
+        <span id="checkin-sub">Loading...</span>
+      </div>
+      <button class="btn btn-ink btn-sm" id="checkin-btn" onclick="doCheckIn()" disabled>Check in</button>
+    </div>
+    <div id="checkin-msg" class="checkin-msg"></div>
 
     <!-- Tab row — now includes Stats link -->
     <div class="tab-row">
@@ -1355,6 +1374,7 @@
       document.getElementById("wallet-addr").textContent = walletAddress.slice(0,6) + "..." + walletAddress.slice(-4);
 
       await loadStats();
+      loadCheckIn();
       await loadQuestion(0);
 
       wp.on("accountsChanged", () => location.reload());
@@ -1364,6 +1384,55 @@
       console.error(err);
       btn.disabled = false;
       btn.textContent = "Connect Wallet";
+    }
+  }
+
+  // ── Daily check-in (InkArcadeCheckIn, Ink mainnet) ──
+  const CHECKIN_ADDRESS = "0x0A6f975f0DB2aF4E2D84914D2B84388d53E94Fc9";
+  const CHECKIN_ABI = [
+    "function checkIn()",
+    "function canCheckIn(address) view returns (bool)",
+    "function currentStreak(address) view returns (uint32)",
+    "function getRecord(address) view returns (uint32 lastDay, uint32 streak, uint32 total)"
+  ];
+  let checkinContract = null;
+
+  async function loadCheckIn() {
+    const sub = document.getElementById("checkin-sub");
+    const btn = document.getElementById("checkin-btn");
+    try {
+      checkinContract = new ethers.Contract(CHECKIN_ADDRESS, CHECKIN_ABI, signer);
+      const can    = await checkinContract.canCheckIn(walletAddress);
+      const streak = Number(await checkinContract.currentStreak(walletAddress));
+      const rec    = await checkinContract.getRecord(walletAddress);
+      const total  = Number(rec[2]);
+      sub.textContent = streak + "-day streak · " + total + " check-in" + (total === 1 ? "" : "s") + " total";
+      btn.disabled = !can;
+      btn.textContent = can ? "Check in" : "Done for today ✓";
+    } catch (e) {
+      console.error(e);
+      sub.textContent = "Check-in is unavailable right now";
+      btn.disabled = true;
+    }
+  }
+
+  async function doCheckIn() {
+    const btn = document.getElementById("checkin-btn");
+    const msg = document.getElementById("checkin-msg");
+    btn.disabled = true;
+    msg.textContent = "Confirm the transaction in your wallet...";
+    try {
+      const tx = await checkinContract.checkIn();
+      msg.textContent = "Confirming on Ink...";
+      await tx.wait();
+      msg.textContent = "Checked in. See you tomorrow!";
+      await loadCheckIn();
+    } catch (e) {
+      console.error(e);
+      msg.textContent = (e && (e.code === "ACTION_REJECTED" || e.code === 4001))
+        ? "Cancelled. Nothing was sent."
+        : "That didn't go through. Please try again.";
+      await loadCheckIn();
     }
   }
 
