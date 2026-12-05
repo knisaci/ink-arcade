@@ -501,6 +501,11 @@
       <div class="stat-value" id="statTydro"><span class="skeleton sk-val"></span></div>
       <div class="stat-sub">positions simulated</div>
     </div>
+    <div class="stat-card white">
+      <div class="stat-label">Daily Check-ins</div>
+      <div class="stat-value" id="statCheckins"><span class="skeleton sk-val"></span></div>
+      <div class="stat-sub">on-chain streak check-ins</div>
+    </div>
   </div>
 
   <!-- Daily activity chart -->
@@ -571,149 +576,106 @@
 
 <script>
 // ─── Config ────────────────────────────────────────────────────────────────
-const RPC      = 'https://rpc-gel.inkonchain.com';
 const EXPLORER = 'https://explorer.inkonchain.com/api/v2';
 
 const CONTRACTS = {
-  trivia: '0xC996c0143c4C88F0B0bC32d328D14c071A603CcB',
-  nado:   '0xDE98616Ce38620c475Dac49594571C118519E577',
-  tydro:  '0xcE69A31E5A2aEc27f860DbEA049666D6A9901880',
+  trivia:  '0xC996c0143c4C88F0B0bC32d328D14c071A603CcB',
+  nado:    '0xDE98616Ce38620c475Dac49594571C118519E577',
+  tydro:   '0xcE69A31E5A2aEc27f860DbEA049666D6A9901880',
+  checkin: '0x0A6f975f0DB2aF4E2D84914D2B84388d53E94Fc9',
 };
 
-// Event topic hashes (keccak256)
-// AnswerSubmitted(address indexed player, uint256 indexed questionId, bool correct)
-const TOPIC_ANSWER = '0x' + keccak256str('AnswerSubmitted(address,uint256,bool)');
-// PositionResolved(address indexed player, uint256 scenarioId, bool liquidated, int256 pnl, uint256 fundingCost, uint256 guessedLiqPrice, uint256 actualLiqPrice, uint256 deviationPct)
-const TOPIC_NADO   = '0x' + keccak256str('PositionResolved(address,uint256,bool,int256,uint256,uint256,uint256,uint256)');
-// PositionResult(address indexed player, uint256 scenarioId, bool liquidated, uint256 healthFactor, uint256 yieldEarned, uint256 liquidationPrice, bool survived)
-const TOPIC_TYDRO  = '0x' + keccak256str('PositionResult(address,uint256,bool,uint256,uint256,uint256,bool)');
+// Event IDs (keccak256 of each event signature), matched to the deployed contracts.
+// AnswerSubmitted ID was confirmed against real on-chain logs.
+const TOPIC = {
+  answer:   '0x5aab814c4827596c7a4ce76a4cd82d35be274b0ca26d014bbafc854dced52e99', // AnswerSubmitted(address,uint256,uint8,bool,uint256,uint256)
+  nado:     '0x99c8ef46bc4e64cf296b2c8115a6b2a47fe123b64882a1571fef0b9e0815cd28', // PositionResolved(address,uint256,uint8,bool,uint256,int256,uint256,uint256,uint256,bool,uint256)
+  tydro:    '0xdf352655efa1e126c24ddcd81488cd16825dc6f7b2c1a51ca867da719f705bf3', // PositionResult(address,uint8,bool,uint256,uint256,uint256,bool)
+  checkin:  '0xabc2cb3b2a4c2494a375c43d9aaf3db280dbbde233514be501c2bbb2adac6a03', // CheckedIn(address,uint32,uint32,uint32)
+};
 
-// Inline keccak256 for event signatures — using a tiny pure-JS implementation
-function keccak256str(str) {
-  // We'll compute this via the RPC eth_getLogs approach instead and use
-  // Blockscout's known-event filter by contract + address
-  return null;
+// Read the Nth 32-byte value from a log's data field as a number (0-based)
+function word(data, n) {
+  const hex = (data || '0x').slice(2);
+  const w = hex.slice(n * 64, n * 64 + 64);
+  return w ? parseInt(w.slice(-8), 16) : 0;   // last 4 bytes is plenty for flags and small counts
+}
+function topicAddr(l) {
+  return l.topics && l.topics[1] ? ('0x' + l.topics[1].slice(-40)).toLowerCase() : null;
 }
 
-// ─── Blockscout API helpers ─────────────────────────────────────────────────
-// Blockscout v2 API: get all transactions/events for a contract
-async function fetchLogs(contract, topic) {
-  // Blockscout v2 internal txs / logs endpoint
-  const url = `${EXPLORER}/addresses/${contract}/logs?limit=10000`;
-  try {
-    const r = await fetch(url);
-    const d = await r.json();
-    return d.items || [];
-  } catch(e) {
-    console.warn('fetchLogs failed', contract, e);
-    return [];
-  }
-}
-
+// ─── Blockscout helpers ─────────────────────────────────────────────────────
+// Fetches every page of logs for a contract. Throws on failure so we never show fake zeros.
 async function fetchAllLogs(contract) {
   let items = [];
   let nextPageParams = null;
   let pages = 0;
-  const maxPages = 20; // cap at 20 pages (200k events max)
+  const maxPages = 40;
 
   do {
-    let url = `${EXPLORER}/addresses/${contract}/logs?limit=50`;
-    if (nextPageParams) {
-      const params = new URLSearchParams(nextPageParams);
-      url += '&' + params.toString();
-    }
-    try {
-      const r = await fetch(url);
-      const d = await r.json();
-      items = items.concat(d.items || []);
-      nextPageParams = d.next_page_params || null;
-      pages++;
-    } catch(e) {
-      console.warn('fetchAllLogs page error', e);
-      break;
-    }
+    let url = `${EXPLORER}/addresses/${contract}/logs`;
+    if (nextPageParams) url += '?' + new URLSearchParams(nextPageParams).toString();
+    const r = await fetch(url);
+    if (!r.ok) throw new Error('Blockscout returned HTTP ' + r.status + ' for ' + contract);
+    const d = await r.json();
+    items = items.concat(d.items || []);
+    nextPageParams = d.next_page_params || null;
+    pages++;
   } while (nextPageParams && pages < maxPages);
 
   return items;
 }
 
-// RPC call helper
-async function rpcCall(method, params) {
-  const r = await fetch(RPC, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-  });
-  const d = await r.json();
-  return d.result;
+function only(logs, topic) {
+  return logs.filter(l => l.topics && l.topics[0] && l.topics[0].toLowerCase() === topic);
 }
 
 // ─── Main data fetch ────────────────────────────────────────────────────────
 async function loadStats() {
   try {
-    const [triviaLogs, nadoLogs, tydroLogs] = await Promise.all([
+    const [triviaAll, nadoAll, tydroAll, checkinAll] = await Promise.all([
       fetchAllLogs(CONTRACTS.trivia),
       fetchAllLogs(CONTRACTS.nado),
       fetchAllLogs(CONTRACTS.tydro),
+      fetchAllLogs(CONTRACTS.checkin),
     ]);
 
-    // Filter to relevant events by checking topics[0] (event signature)
-    // Blockscout log items have: topics[], data, block_number, tx_hash, index, block_timestamp
+    // Keep only the events we care about (the trivia contract also emits "question added" events)
+    const answerLogs  = only(triviaAll, TOPIC.answer);
+    const nadoLogs    = only(nadoAll,   TOPIC.nado);
+    const tydroLogs   = only(tydroAll,  TOPIC.tydro);
+    const checkinLogs = only(checkinAll, TOPIC.checkin);
 
-    // AnswerSubmitted — 4 topics: sig, player (indexed), questionId (indexed), + data for bool
-    // We identify these as logs with 3+ topics from the trivia contract
-    const answerLogs = triviaLogs.filter(l =>
-      l.topics && l.topics.length >= 3 &&
-      l.topics[0] && l.topics[0].toLowerCase().includes('') // all logs from trivia = answers
+    // ── Unique wallets across all contracts ────────────────────────────────
+    const walletSet = new Set();
+    [answerLogs, nadoLogs, tydroLogs, checkinLogs].forEach(set =>
+      set.forEach(l => { const a = topicAddr(l); if (a) walletSet.add(a); })
     );
 
-    // For Nado and Tydro, all logs from those contracts are the relevant events
-    const nadoEvents  = nadoLogs.filter(l => l.topics && l.topics.length >= 2);
-    const tydroEvents = tydroLogs.filter(l => l.topics && l.topics.length >= 2);
-
-    // Use ALL trivia logs (each = one answer submitted)
-    const allAnswerLogs = triviaLogs;
-
-    // ── Unique wallets across all 3 contracts ──────────────────────────────
-    const walletSet = new Set();
-    // trivia: topics[1] is indexed player = address (32 bytes, last 20)
-    allAnswerLogs.forEach(l => {
-      if (l.topics && l.topics[1]) {
-        const addr = '0x' + l.topics[1].slice(-40);
-        walletSet.add(addr.toLowerCase());
-      }
-    });
-    nadoLogs.forEach(l => {
-      if (l.topics && l.topics[1]) {
-        const addr = '0x' + l.topics[1].slice(-40);
-        walletSet.add(addr.toLowerCase());
-      }
-    });
-    tydroLogs.forEach(l => {
-      if (l.topics && l.topics[1]) {
-        const addr = '0x' + l.topics[1].slice(-40);
-        walletSet.add(addr.toLowerCase());
-      }
-    });
-
-    // ── Per-wallet trivia stats for leaderboard ────────────────────────────
-    // topics[2] = questionId (indexed uint256)
-    // data = bool correct (32 bytes, last byte)
-    const walletStats = {}; // addr -> { answered, correct }
-    allAnswerLogs.forEach(l => {
-      if (!l.topics || !l.topics[1]) return;
-      const addr = ('0x' + l.topics[1].slice(-40)).toLowerCase();
+    // ── Trivia: per-wallet answers and correct count ──────────────────────
+    // data = [uint8 chosenOption][bool correct][uint256][uint256]
+    const walletStats = {};
+    let totalCorrect = 0;
+    answerLogs.forEach(l => {
+      const addr = topicAddr(l);
+      if (!addr) return;
       if (!walletStats[addr]) walletStats[addr] = { answered: 0, correct: 0 };
       walletStats[addr].answered++;
-      // correct is in data — last byte of 32-byte word
-      if (l.data && l.data.length >= 2) {
-        const lastByte = parseInt(l.data.slice(-2), 16);
-        if (lastByte === 1) walletStats[addr].correct++;
-      }
+      if (word(l.data, 1) === 1) { walletStats[addr].correct++; totalCorrect++; }
     });
+    const correctRate = answerLogs.length > 0
+      ? Math.round((totalCorrect / answerLogs.length) * 100) : 0;
+
+    // ── Nado: liquidated flag is the 2nd data value ────────────────────────
+    // data = [uint8 scenarioId][bool liquidated][...]
+    const nadoLiqCount = nadoLogs.filter(l => word(l.data, 1) === 1).length;
+
+    // ── Tydro: liquidated flag is the 1st data value ───────────────────────
+    // data = [bool liquidated][healthFactor][yieldEarned][liqPrice][bool survived]
+    const tydroLiqCount = tydroLogs.filter(l => word(l.data, 0) === 1).length;
 
     // ── Daily activity (last 14 days) ──────────────────────────────────────
-    const allLogs = [...allAnswerLogs, ...nadoLogs, ...tydroLogs];
+    const allLogs = [...answerLogs, ...nadoLogs, ...tydroLogs, ...checkinLogs];
     const now = Date.now();
     const dayMs = 86400000;
     const days = 14;
@@ -727,81 +689,30 @@ async function loadStats() {
       if (!l.block_timestamp) return;
       const ts = new Date(l.block_timestamp).getTime();
       const daysAgo = Math.floor((now - ts) / dayMs);
-      if (daysAgo >= 0 && daysAgo < days) {
-        dayCounts[days - 1 - daysAgo]++;
-      }
-    });
-
-    // ── Correct answer rate for trivia ────────────────────────────────────
-    let totalCorrect = 0;
-    allAnswerLogs.forEach(l => {
-      if (l.data && l.data.length >= 2) {
-        const lastByte = parseInt(l.data.slice(-2), 16);
-        if (lastByte === 1) totalCorrect++;
-      }
-    });
-    const correctRate = allAnswerLogs.length > 0
-      ? Math.round((totalCorrect / allAnswerLogs.length) * 100)
-      : 0;
-
-    // ── Nado: liquidation rate ─────────────────────────────────────────────
-    let nadoLiqCount = 0;
-    nadoLogs.forEach(l => {
-      if (l.topics && l.topics.length >= 3) {
-        // topics[2] = liquidated bool (indexed) or check data
-        // For NadoSimulator: PositionResolved(address indexed player, uint256 scenarioId, bool liquidated, ...)
-        // scenarioId is NOT indexed (no topic for it), liquidated is in data
-        const data = l.data || '';
-        if (data.length >= 64) {
-          // first 32 bytes = scenarioId, next check liquidated
-          // Actually with: player indexed, rest in data
-          // data = abi.encode(scenarioId, liquidated, pnl, fundingCost, guessedLiqPrice, actualLiqPrice, deviationPct)
-          const liquidatedWord = data.slice(64 + 2, 64 + 64 + 2); // second 32-byte word
-          if (liquidatedWord && parseInt(liquidatedWord.slice(-2), 16) === 1) nadoLiqCount++;
-        }
-      }
-    });
-
-    // ── Tydro: survival rate ──────────────────────────────────────────────
-    let tydroLiqCount = 0;
-    tydroLogs.forEach(l => {
-      const data = l.data || '';
-      if (data.length >= 130) {
-        // PositionResult(address indexed player, scenarioId, liquidated, healthFactor, yieldEarned, liquidationPrice, survived)
-        // data = abi.encode(scenarioId, liquidated, healthFactor, yieldEarned, liquidationPrice, survived)
-        const liquidatedWord = data.slice(64 + 2, 64 + 64 + 2);
-        if (liquidatedWord && parseInt(liquidatedWord.slice(-2), 16) === 1) tydroLiqCount++;
-      }
+      if (daysAgo >= 0 && daysAgo < days) dayCounts[days - 1 - daysAgo]++;
     });
 
     // ─── Render ──────────────────────────────────────────────────────────
-    // Top stats
-    document.getElementById('statWallets').textContent = walletSet.size;
-    document.getElementById('statAnswers').textContent = allAnswerLogs.length;
-    document.getElementById('statNado').textContent    = nadoLogs.length;
-    document.getElementById('statTydro').textContent   = tydroLogs.length;
+    document.getElementById('statWallets').textContent  = walletSet.size;
+    document.getElementById('statAnswers').textContent  = answerLogs.length;
+    document.getElementById('statNado').textContent     = nadoLogs.length;
+    document.getElementById('statTydro').textContent    = tydroLogs.length;
+    document.getElementById('statCheckins').textContent = checkinLogs.length;
 
-    // Last updated
     document.getElementById('lastUpdated').textContent =
       'Last updated: ' + new Date().toLocaleString('en-AU', { timeZone: 'Australia/Sydney', hour12: true });
 
-    // Activity chart
     renderChart(dayCounts, dayLabels);
-
-    // Leaderboard
     renderLeaderboard(walletStats);
-
-    // Protocol breakdowns
-    renderTriviaBreakdown(allAnswerLogs.length, totalCorrect, correctRate);
+    renderTriviaBreakdown(answerLogs.length, totalCorrect, correctRate);
     renderNadoBreakdown(nadoLogs.length, nadoLiqCount);
     renderTydroBreakdown(tydroLogs.length, tydroLiqCount);
 
-  } catch(err) {
+  } catch (err) {
     console.error('Stats load error:', err);
     document.getElementById('lastUpdated').innerHTML =
-      '<span class="error-msg">⚠ Could not load on-chain data. Check RPC or Blockscout status.</span>';
-    // Show empty states
-    ['statWallets','statAnswers','statNado','statTydro'].forEach(id => {
+      '<span class="error-msg">⚠ Could not load on-chain data right now. Please refresh in a minute.</span>';
+    ['statWallets','statAnswers','statNado','statTydro','statCheckins'].forEach(id => {
       document.getElementById(id).textContent = '—';
     });
     document.getElementById('activityChart').innerHTML = '<div class="empty-state">No data</div>';
